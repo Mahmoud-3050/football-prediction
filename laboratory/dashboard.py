@@ -744,13 +744,14 @@ def overview(
     )
     rows = _apply(loaded, filters)
     leagues, seasons, teams = _filter_choices(connection, filters.get("league", ""))
+    rounds = _round_choices(connection, filters.get("league", ""), filters.get("season", ""))
     has_any = (
         connection.execute("SELECT 1 FROM matches LIMIT 1").fetchone() is not None
     )
     body = [
         _masthead("Overview", filters, active="overview"),
         _jobs_panel(connection, filters, csrf_token=csrf_token),
-        _filter_form("/", filters, leagues, seasons, teams, submit="Update"),
+        _filter_form("/", filters, leagues, seasons, teams, rounds=rounds, submit="Update"),
     ]
     if not has_any:
         body.append(
@@ -1230,15 +1231,168 @@ def match_list(
             f" · page {page} of {pages}</p>{bulk_form}</div>"
         )
         pager = _pager("/matches", filters, page, pages)
+    rounds = _round_choices(connection, filters.get("league", ""), filters.get("season", ""))
     body = [
         _masthead("Matches", filters, active="matches"),
-        _filter_form("/matches", filters, leagues, seasons, teams, submit="Show matches"),
+        _filter_form("/matches", filters, leagues, seasons, teams, rounds=rounds, submit="Show matches"),
         notice,
         toolbar,
         listing,
         pager,
     ]
     return _page("Matches", "\n".join(body), filters)
+
+
+def _match_ai_analysis_prompt(
+    match: dict[str, Any],
+    result: sqlite3.Row | None,
+    preferred: sqlite3.Row,
+    evaluation: sqlite3.Row | None,
+    snapshot: sqlite3.Row | None,
+) -> str:
+    """Build a ready-to-copy AI Analysis prompt containing all prediction data for one match."""
+    body = _json(preferred["body_json"]) or {}
+    metrics = _json(evaluation["metrics_json"]) if evaluation else None
+    home_label = _club_label(match, "home")
+    away_label = _club_label(match, "away")
+    comp = str(match.get("competition") or "")
+    season = str(match.get("season") or "")
+    kickoff = str(match.get("kickoff") or "")
+
+    ft = body.get("full_time") or {}
+    r1x2 = ft.get("result_1x2") or {}
+    ph = float(r1x2.get("home") or 0.0)
+    pd_ = float(r1x2.get("draw") or 0.0)
+    pa = float(r1x2.get("away") or 0.0)
+    ml_1x2 = str(r1x2.get("most_likely") or max((("home", ph), ("draw", pd_), ("away", pa)), key=lambda x: x[1])[0])
+
+    cells = sorted(
+        (
+            (int(c["home_goals"]), int(c["away_goals"]), float(c["probability"]))
+            for c in (ft.get("exact_scores") or [])
+            if isinstance(c, dict) and "home_goals" in c and "away_goals" in c and "probability" in c
+        ),
+        key=lambda x: x[2],
+        reverse=True,
+    )
+    ml_score = ft.get("exact_score_most_likely") or {}
+    top1_str = (
+        f"{ml_score['home_goals']}-{ml_score['away_goals']}"
+        if isinstance(ml_score, dict) and "home_goals" in ml_score and "away_goals" in ml_score
+        else (f"{cells[0][0]}-{cells[0][1]}" if cells else "N/A")
+    )
+    top5_str = ", ".join(f"{hg}-{ag} ({p:.1%})" for hg, ag, p in cells[:5]) if cells else "N/A"
+
+    ou25 = ft.get("over_under_2_5") or {}
+    ou35 = ft.get("over_under_3_5") or {}
+    p_o15 = sum(p for hg, ag, p in cells if (hg + ag) >= 2) if cells else None
+    p_btts = sum(p for hg, ag, p in cells if hg >= 1 and ag >= 1) if cells else None
+
+    lines = [
+        f"You are a senior quantitative football analyst. Analyze the statistical model output below for this single match (statistical estimate only, not betting advice).",
+        "",
+        "## Match Context",
+        f"- Fixture: {home_label} vs {away_label}",
+        f"- Competition: {comp} (Season {season})",
+        f"- Kickoff (UTC): {kickoff}",
+        f"- Model: {preferred['model_id']} (engine={preferred['engine']}, config={body.get('config_id', 'N/A')}, dependence={body.get('dependence', 'N/A')}, k={body.get('k', 'N/A')})",
+    ]
+    if snapshot is not None:
+        lines.append(
+            f"- Prior Coverage: FT={snapshot['prior_ft']} matches, HT={snapshot['prior_ht']} matches, leakage_ok={bool(snapshot['leakage_ok'])}"
+        )
+
+    if result is not None and result["ft_home"] is not None and result["ft_away"] is not None:
+        ht_part = (
+            f" (HT {result['ht_home']}-{result['ht_away']})"
+            if result["ht_home"] is not None and result["ht_away"] is not None
+            else ""
+        )
+        lines.append(f"- Actual Result: {result['ft_home']}-{result['ft_away']}{ht_part}")
+    else:
+        lines.append("- Actual Result: Not finished / Upcoming")
+
+    lines.extend(
+        [
+            "",
+            "## Expected Goals & Strength Inputs",
+            f"- Expected Goals (xG/Lambda): Home={ft.get('lambda_home', body.get('lambda_home', 'N/A'))}, Away={ft.get('lambda_away', body.get('lambda_away', 'N/A'))}",
+            f"- League Averages: Home={body.get('league_home_avg', 'N/A')}, Away={body.get('league_away_avg', 'N/A')}",
+        ]
+    )
+    ratios = body.get("ratios")
+    if isinstance(ratios, dict) and ratios:
+        lines.append(f"- Team Strength Ratios: {json.dumps(ratios, ensure_ascii=False)}")
+
+    lines.extend(
+        [
+            "",
+            "## Full-Time Probabilities",
+            f"- 1X2: Home {ph:.1%} | Draw {pd_:.1%} | Away {pa:.1%} (Top Pick: {ml_1x2.upper()})",
+            f"- Double Chance: 1X {(ph + pd_):.1%} | X2 {(pd_ + pa):.1%} | 12 {(ph + pa):.1%}",
+            f"- Most Likely Score: {top1_str}",
+            f"- Top 5 Exact Scores: {top5_str}",
+        ]
+    )
+    if isinstance(ou25.get("over"), (int, float)):
+        lines.append(
+            f"- Over/Under 2.5: Over {float(ou25['over']):.1%} | Under {float(ou25.get('under', 1.0 - float(ou25['over']))):.1%} (Pick: {str(ou25.get('most_likely', '')).upper()})"
+        )
+    if isinstance(ou35.get("over"), (int, float)):
+        lines.append(
+            f"- Over/Under 3.5: Over {float(ou35['over']):.1%} | Under {float(ou35.get('under', 1.0 - float(ou35['over']))):.1%} (Pick: {str(ou35.get('most_likely', '')).upper()})"
+        )
+    if p_o15 is not None:
+        lines.append(f"- Over/Under 1.5: Over {p_o15:.1%} | Under {(1.0 - p_o15):.1%}")
+    if p_btts is not None:
+        lines.append(f"- BTTS: Yes {p_btts:.1%} | No {(1.0 - p_btts):.1%}")
+
+    ht = body.get("half_time") or {}
+    lines.extend(["", "## Half-Time Probabilities"])
+    if ht.get("withheld"):
+        lines.append(f"- Half-Time Market: Withheld ({ht.get('reason') or 'insufficient HT sample'})")
+    else:
+        ht_r = ht.get("result_1x2") or {}
+        if all(k in ht_r for k in ("home", "draw", "away")):
+            lines.append(
+                f"- HT 1X2: Home {float(ht_r['home']):.1%} | Draw {float(ht_r['draw']):.1%} | Away {float(ht_r['away']):.1%} (Pick: {str(ht_r.get('most_likely', '')).upper()})"
+            )
+            lines.append(
+                f"- HT Expected Goals: Home={ht.get('lambda_home', 'N/A')}, Away={ht.get('lambda_away', 'N/A')}"
+            )
+            ht_cells = sorted(
+                (
+                    (int(c["home_goals"]), int(c["away_goals"]), float(c["probability"]))
+                    for c in (ht.get("exact_scores") or [])
+                    if isinstance(c, dict) and "home_goals" in c and "away_goals" in c and "probability" in c
+                ),
+                key=lambda x: x[2],
+                reverse=True,
+            )
+            if ht_cells:
+                lines.append(
+                    "- HT Top 3 Exact Scores: " + ", ".join(f"{hg}-{ag} ({p:.1%})" for hg, ag, p in ht_cells[:3])
+                )
+
+    if isinstance(metrics, dict) and metrics:
+        lines.extend(["", "## Post-Match Evaluation Metrics"])
+        for m_key in ("full_time_1x2", "exact_score", "half_time_1x2", "over_under_2_5", "over_under_3_5"):
+            m_val = metrics.get(m_key)
+            if isinstance(m_val, dict) and m_val.get("status") == "scored":
+                lines.append(
+                    f"- {m_key}: correct={m_val.get('correct')}, log_loss={m_val.get('log_loss')}, brier={m_val.get('brier')}, p_actual={m_val.get('probability_of_actual')}"
+                )
+
+    lines.extend(
+        [
+            "",
+            "## Analysis Tasks",
+            "1. Summarize the match profile (tempo, goal expectation, dominance vs. parity, and scoreline concentration).",
+            "2. Highlight the strongest and most fragile probability signals across 1X2, Double Chance, Totals (O/U 1.5, 2.5, 3.5), BTTS, and Half-Time.",
+            "3. Identify key statistical caveats or tail risks (e.g., draw sensitivity, small sample shrinkage, or xG vs. goal variance).",
+        ]
+    )
+    return "\n".join(lines)
 
 
 def match_detail(
@@ -1394,6 +1548,7 @@ def match_detail(
             query=filters,
         ),
         _facts(match, snapshot),
+        _recent_form_panel(connection, match),
     ]
     preferred = next((item for item in predictions if item["engine"] == filters["engine"]), None)
     if preferred is None and predictions:
@@ -1415,6 +1570,21 @@ def match_detail(
                 evaluation,
                 runs.get(preferred["engine"]),
             )
+        )
+        ai_prompt = _match_ai_analysis_prompt(match, result, preferred, evaluation, snapshot)
+        parts.append(
+            '<section class="prompt-export-panel" id="match-ai-analysis">'
+            '  <div class="prompt-header">'
+            '    <h3>AI Analysis Prompt</h3>'
+            '    <button type="button" class="copy-prompt-btn" data-copy-target="match-ai-prompt-text">'
+            '      Copy Prompt for AI Analysis'
+            '    </button>'
+            '  </div>'
+            '  <p class="note" style="margin-bottom:12px;">'
+            '    Contains all prediction probabilities, expected goals, top scorelines, half-time outlook, and evaluation data for this match.'
+            '  </p>'
+            f'  <textarea id="match-ai-prompt-text" readonly>{html.escape(ai_prompt)}</textarea>'
+            '</section>'
         )
     elif runs:
         for engine, run in runs.items():
@@ -1464,6 +1634,7 @@ def _filters(
         "experiment": BOT_EXPERIMENT_ID,
         "league": one("league").upper(),
         "season": one("season"),
+        "round": one("round"),
         "team": one("team"),
         "date_from": one("date_from"),
         "date_to": one("date_to"),
@@ -1608,6 +1779,15 @@ def _match_join_sql(
                 WHEN m.competition = 'PL' THEN ?
                 ELSE 'BOT-' || m.competition || '-live'
              END
+             AND pr.prediction_id = (
+                SELECT pr2.prediction_id
+                FROM predictions pr2
+                WHERE pr2.match_id = m.match_id
+                  AND pr2.engine = 'score_model'
+                  AND pr2.experiment_id = pr.experiment_id
+                ORDER BY pr2.created_at DESC, pr2.prediction_id DESC
+                LIMIT 1
+             )
             LEFT JOIN evaluations ev
               ON ev.prediction_id = pr.prediction_id
              AND ev.revision = (
@@ -1630,6 +1810,15 @@ def _match_join_sql(
               ON pr.match_id = m.match_id
              AND pr.engine = ?
              AND pr.experiment_id = ?
+             AND pr.prediction_id = (
+                SELECT pr2.prediction_id
+                FROM predictions pr2
+                WHERE pr2.match_id = m.match_id
+                  AND pr2.engine = pr.engine
+                  AND pr2.experiment_id = pr.experiment_id
+                ORDER BY pr2.created_at DESC, pr2.prediction_id DESC
+                LIMIT 1
+             )
             LEFT JOIN evaluations ev
               ON ev.prediction_id = pr.prediction_id
              AND ev.revision = (
@@ -1639,7 +1828,74 @@ def _match_join_sql(
     return sql, [engine, experiment_id, engine, experiment_id]
 
 
-def _sql_filter_clauses(filters: dict[str, str] | None) -> tuple[str, list[Any]]:
+def _matchday_map(
+    connection: sqlite3.Connection,
+    league: str = "",
+    season: str = "",
+) -> dict[str, str]:
+    """Extract {match_id: matchday_str} from raw_payloads linked to matches."""
+    sql = """
+        SELECT DISTINCT rp.body_json
+        FROM raw_payloads rp
+        JOIN matches m ON m.raw_payload_id = rp.payload_id
+        WHERE m.raw_payload_id IS NOT NULL
+    """
+    params: list[Any] = []
+    if league:
+        sql += " AND m.competition = ?"
+        params.append(league.upper())
+    if season:
+        sql += " AND m.season = ?"
+        params.append(str(season))
+    mapping: dict[str, str] = {}
+    for row in connection.execute(sql, params):
+        try:
+            body = json.loads(row["body_json"])
+        except Exception:
+            continue
+        for item in body.get("matches") or []:
+            mid = item.get("id")
+            md = item.get("matchday")
+            if mid is not None and md is not None:
+                try:
+                    mapping[str(mid)] = str(int(md))
+                except (TypeError, ValueError):
+                    continue
+    return mapping
+
+
+def _round_choices(
+    connection: sqlite3.Connection,
+    league: str = "",
+    season: str = "",
+) -> list[str]:
+    """Return numerically sorted distinct matchday strings."""
+    md_map = _matchday_map(connection, league, season)
+    return [str(n) for n in sorted({int(v) for v in md_map.values()})]
+
+
+def _round_match_ids(
+    connection: sqlite3.Connection,
+    filters: dict[str, str] | None,
+) -> list[str] | None:
+    if not filters:
+        return None
+    round_val = (filters.get("round") or "").strip()
+    if not round_val:
+        return None
+    md_map = _matchday_map(
+        connection,
+        (filters.get("league") or "").strip(),
+        (filters.get("season") or "").strip(),
+    )
+    return [mid for mid, md in md_map.items() if md == round_val]
+
+
+def _sql_filter_clauses(
+    filters: dict[str, str] | None,
+    *,
+    round_ids: list[str] | None = None,
+) -> tuple[str, list[Any]]:
     """Push list filters into SQL. Verdict/confidence stay in Python."""
 
     if not filters:
@@ -1672,11 +1928,12 @@ def _sql_filter_clauses(filters: dict[str, str] | None) -> tuple[str, list[Any]]
             )"""
         )
         params.extend([team, team, team, team])
-    date_from = (filters.get("date_from") or "").strip()
+    has_round = bool((filters.get("round") or "").strip())
+    date_from = "" if has_round else (filters.get("date_from") or "").strip()
     if date_from:
         clauses.append("substr(m.kickoff, 1, 10) >= ?")
         params.append(date_from)
-    date_to = (filters.get("date_to") or "").strip()
+    date_to = "" if has_round else (filters.get("date_to") or "").strip()
     if date_to:
         clauses.append("substr(m.kickoff, 1, 10) <= ?")
         params.append(date_to)
@@ -1689,6 +1946,21 @@ def _sql_filter_clauses(filters: dict[str, str] | None) -> tuple[str, list[Any]]
     if status != "all":
         clauses.append("COALESCE(er.status, 'pending') = ?")
         params.append(status)
+    if round_ids is not None:
+        if not round_ids:
+            clauses.append("1 = 0")
+        elif len(round_ids) <= 500:
+            marks = ",".join("?" for _ in round_ids)
+            clauses.append(f"m.match_id IN ({marks})")
+            params.extend(round_ids)
+        else:
+            chunk_clauses: list[str] = []
+            for start in range(0, len(round_ids), 500):
+                chunk = round_ids[start : start + 500]
+                marks = ",".join("?" for _ in chunk)
+                chunk_clauses.append(f"m.match_id IN ({marks})")
+                params.extend(chunk)
+            clauses.append("(" + " OR ".join(chunk_clauses) + ")")
     if not clauses:
         return "", []
     return " WHERE " + " AND ".join(clauses), params
@@ -1769,6 +2041,7 @@ def _attach_prediction_bodies(
                 WHEN m.competition = 'PL' THEN ?
                 ELSE 'BOT-' || m.competition || '-live'
               END
+            ORDER BY pr.created_at ASC, pr.prediction_id ASC
         """
         params: list[Any] = [*ids, BOT_EXPERIMENT_ID]
     else:
@@ -1778,6 +2051,7 @@ def _attach_prediction_bodies(
             WHERE match_id IN ({marks})
               AND engine = ?
               AND experiment_id = ?
+            ORDER BY created_at ASC, prediction_id ASC
         """
         params = [*ids, engine, experiment_id]
     by_id = {
@@ -1810,7 +2084,8 @@ def _load(
     join_sql, join_params = _match_join_sql(
         engine, experiment_id, include_body=include_body
     )
-    where_sql, where_params = _sql_filter_clauses(filters)
+    round_ids = _round_match_ids(connection, filters)
+    where_sql, where_params = _sql_filter_clauses(filters, round_ids=round_ids)
     sql = select + join_sql + where_sql + _order_sql(filters)
     params: list[Any] = [*join_params, *where_params]
     if limit is not None:
@@ -1829,7 +2104,8 @@ def _count_matches(
     join_sql, join_params = _match_join_sql(
         engine, experiment_id, include_body=False
     )
-    where_sql, where_params = _sql_filter_clauses(filters)
+    round_ids = _round_match_ids(connection, filters)
+    where_sql, where_params = _sql_filter_clauses(filters, round_ids=round_ids)
     row = connection.execute(
         "SELECT COUNT(*) AS n " + join_sql + where_sql,
         [*join_params, *where_params],
@@ -2620,8 +2896,14 @@ def _filter_form(
     teams: list[str],
     *,
     submit: str,
+    rounds: list[str] | None = None,
 ) -> str:
     league_labels = {code: _league_label(code) for code in leagues}
+    round_list = rounds if rounds is not None else []
+    selected_round = (filters.get("round") or "").strip()
+    if selected_round and selected_round not in round_list:
+        round_list = sorted({*round_list, selected_round}, key=lambda v: (0, int(v)) if v.isdigit() else (1, v))
+    round_labels = {r: f"Round {r}" for r in round_list}
     return f"""
     <form class="filters" method="get" action="{html.escape(action)}">
       <label class="filter-span-2">Engine
@@ -2642,14 +2924,20 @@ def _filter_form(
           {_options(seasons, filters["season"])}
         </select>
       </label>
+      <label>Round
+        <select name="round">
+          <option value="">All rounds</option>
+          {_options(round_list, selected_round, labels=round_labels)}
+        </select>
+      </label>
       <label class="filter-span-2">Club
         <select name="team">
           <option value="">Any club</option>
           {_options(teams, filters["team"])}
         </select>
       </label>
-      <label>From <input type="date" name="date_from" value="{html.escape(filters["date_from"])}"></label>
-      <label>To <input type="date" name="date_to" value="{html.escape(filters["date_to"])}"></label>
+      <label>From <input type="date" name="date_from" value="{"" if selected_round else html.escape(filters["date_from"])}"{" disabled" if selected_round else ""}></label>
+      <label>To <input type="date" name="date_to" value="{"" if selected_round else html.escape(filters["date_to"])}"{" disabled" if selected_round else ""}></label>
       <label>Fixture
         <select name="fixture">{_options(
             ["all", "finished", "scheduled"],
@@ -2854,6 +3142,143 @@ def _facts(match: sqlite3.Row, snapshot: sqlite3.Row | None) -> str:
       {match_id_card}
     </section>
     """
+
+
+def _recent_competition_matches(
+    connection: sqlite3.Connection,
+    team_id: str,
+    competition: str,
+    before_kickoff: str,
+    *,
+    limit: int = 5,
+) -> list[dict[str, Any]]:
+    """Return up to `limit` most recent finished matches for `team_id` in `competition` before `before_kickoff`."""
+    rows = connection.execute(
+        """
+        SELECT m.match_id, m.kickoff, m.home_id, m.home_name, m.away_id, m.away_name,
+               r.ft_home, r.ft_away
+        FROM matches m
+        JOIN result_revisions r
+          ON r.match_id = m.match_id
+         AND r.revision = (
+             SELECT MAX(r2.revision) FROM result_revisions r2 WHERE r2.match_id = m.match_id
+         )
+        WHERE m.competition = ?
+          AND m.kickoff < ?
+          AND (m.home_id = ? OR m.away_id = ?)
+          AND r.ft_home IS NOT NULL
+          AND r.ft_away IS NOT NULL
+        ORDER BY m.kickoff DESC
+        LIMIT ?
+        """,
+        (competition, before_kickoff, team_id, team_id, limit),
+    ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def _recent_form_panel(connection: sqlite3.Connection, match: dict[str, Any]) -> str:
+    """Render the last 5 finished competition matches for both home and away teams."""
+    from laboratory.store import crest_url_for_team, team_crest_map, team_display_map
+
+    competition = str(match.get("competition") or "")
+    kickoff = str(match.get("kickoff") or "")
+    home_id = str(match.get("home_id") or "")
+    away_id = str(match.get("away_id") or "")
+    if not competition or not kickoff or not home_id or not away_id:
+        return ""
+
+    home_recent = _recent_competition_matches(connection, home_id, competition, kickoff, limit=5)
+    away_recent = _recent_competition_matches(connection, away_id, competition, kickoff, limit=5)
+
+    all_ids: list[str] = [home_id, away_id]
+    for item in home_recent + away_recent:
+        all_ids.append(str(item["home_id"]))
+        all_ids.append(str(item["away_id"]))
+    unique_ids = list(dict.fromkeys(all_ids))
+    displays = team_display_map(connection, unique_ids)
+    crests = team_crest_map(connection, unique_ids)
+    league_name = _league_label(competition)
+
+    def crest_for(tid: str) -> str | None:
+        return crests.get(tid) or crest_url_for_team(tid, fetch=False)
+
+    def render_team_column(team_id: str, team_label: str, items: list[dict[str, Any]]) -> str:
+        team_crest = crest_for(team_id)
+        head_title = (
+            f'<div class="recent-team-title">'
+            f'{_logo_img(team_crest, team_label, size=22)}'
+            f'<div>'
+            f'<h3>{html.escape(team_label)}</h3>'
+            f'<span class="note">Last {len(items) if items else 5} · {html.escape(league_name)}</span>'
+            f'</div>'
+            f'</div>'
+        )
+        if not items:
+            return (
+                f'<div class="recent-team-card">'
+                f'  <div class="recent-team-head">{head_title}</div>'
+                f'  <p class="note recent-empty">No prior finished matches in {html.escape(league_name)}.</p>'
+                f'</div>'
+            )
+
+        pills: list[str] = []
+        rows_html: list[str] = []
+        kinds = {"W": "win", "D": "draw", "L": "loss"}
+        for item in items:
+            m_home_id = str(item["home_id"])
+            m_away_id = str(item["away_id"])
+            is_home = m_home_id == team_id
+            ft_h = int(item["ft_home"])
+            ft_a = int(item["ft_away"])
+            team_gf = ft_h if is_home else ft_a
+            team_ga = ft_a if is_home else ft_h
+            mark = "W" if team_gf > team_ga else "D" if team_gf == team_ga else "L"
+            pills.append(f'<span class="form-pill {kinds[mark]}" title="{mark}">{mark}</span>')
+            m_home_label = displays.get(m_home_id) or str(item["home_name"])
+            m_away_label = displays.get(m_away_id) or str(item["away_name"])
+            m_home_crest = crest_for(m_home_id)
+            m_away_crest = crest_for(m_away_id)
+            home_cls = "recent-team-name is-focus" if is_home else "recent-team-name"
+            away_cls = "recent-team-name is-focus" if not is_home else "recent-team-name"
+            href = f"/matches/{html.escape(str(item['match_id']))}"
+            rows_html.append(
+                f'<a class="recent-match-row" href="{href}">'
+                f'  <span class="form-pill {kinds[mark]}" aria-label="{mark}">{mark}</span>'
+                f'  <span class="recent-fixture">'
+                f'    <span class="recent-side recent-side-home">'
+                f'      <span class="{home_cls}">{html.escape(m_home_label)}</span>'
+                f'      {_logo_img(m_home_crest, m_home_label, size=18)}'
+                f'    </span>'
+                f'    <span class="recent-score mono">{ft_h}–{ft_a}</span>'
+                f'    <span class="recent-side recent-side-away">'
+                f'      {_logo_img(m_away_crest, m_away_label, size=18)}'
+                f'      <span class="{away_cls}">{html.escape(m_away_label)}</span>'
+                f'    </span>'
+                f'  </span>'
+                f'  <span class="recent-date note">{_when_short(str(item["kickoff"]))}</span>'
+                f'</a>'
+            )
+
+        return (
+            f'<div class="recent-team-card">'
+            f'  <div class="recent-team-head">{head_title}'
+            f'    <span class="form-row">{"".join(pills)}</span>'
+            f'  </div>'
+            f'  <div class="recent-match-list">{"".join(rows_html)}</div>'
+            f'</div>'
+        )
+
+    home_col = render_team_column(home_id, _club_label(match, "home"), home_recent)
+    away_col = render_team_column(away_id, _club_label(match, "away"), away_recent)
+    return (
+        f'<section class="panel recent-form-panel" aria-label="Last 5 matches in {html.escape(league_name)}">'
+        f'  <div class="recent-form-header">'
+        f'    <h2>Recent Form · {html.escape(league_name)}</h2>'
+        f'    <span class="note">Last 5 finished competition matches prior to kickoff</span>'
+        f'  </div>'
+        f'  <div class="recent-form-grid">{home_col}{away_col}</div>'
+        f'</section>'
+    )
 
 
 def _comparison(
@@ -3440,6 +3865,7 @@ def _default_filters() -> dict[str, str]:
         "experiment": BOT_EXPERIMENT_ID,
         "league": "",
         "season": "",
+        "round": "",
         "team": "",
         "date_from": "",
         "date_to": "",
@@ -4521,6 +4947,56 @@ def _page(title: str, body: str, filters: dict[str, str] | None = None, *, extra
     .form-pill.win {{ background: rgba(52, 211, 153, 0.2); color: var(--good); }}
     .form-pill.draw {{ background: rgba(147, 164, 189, 0.2); color: var(--muted); }}
     .form-pill.loss {{ background: rgba(251, 113, 133, 0.2); color: var(--bad); }}
+    .recent-form-header {{
+      display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between;
+      gap: 8px 16px; margin-bottom: 12px;
+    }}
+    .recent-form-header h2 {{ margin: 0; }}
+    .recent-form-grid {{
+      display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px;
+    }}
+    .recent-team-card {{
+      display: grid; gap: 8px; align-content: start;
+      padding: 12px; border: 1px solid var(--line);
+      border-radius: var(--radius-md); background: rgba(11, 18, 32, 0.55);
+    }}
+    .recent-team-head {{
+      display: flex; align-items: center; justify-content: space-between; gap: 8px;
+      padding-bottom: 8px; border-bottom: 1px solid var(--line);
+    }}
+    .recent-team-title {{ display: flex; align-items: center; gap: 8px; min-width: 0; }}
+    .recent-team-head h3 {{ margin: 0; font-size: 0.98rem; }}
+    .recent-match-list {{ display: grid; gap: 4px; }}
+    .recent-match-row {{
+      display: grid; grid-template-columns: 24px minmax(0, 1fr) auto;
+      align-items: center; gap: 8px; min-height: 44px; padding: 6px 8px;
+      border-radius: var(--radius-sm); text-decoration: none; color: var(--text);
+      border: 1px solid transparent;
+      transition: background-color 0.14s var(--ease), border-color 0.14s var(--ease);
+    }}
+    .recent-match-row:hover {{
+      background: rgba(52, 211, 153, 0.08); border-color: rgba(52, 211, 153, 0.28);
+    }}
+    .recent-fixture {{
+      display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+      align-items: center; gap: 6px; min-width: 0;
+    }}
+    .recent-side {{
+      display: flex; align-items: center; gap: 6px; min-width: 0;
+    }}
+    .recent-side-home {{ justify-content: flex-end; text-align: right; }}
+    .recent-side-away {{ justify-content: flex-start; text-align: left; }}
+    .recent-team-name {{
+      overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+      font-size: 0.85rem; color: var(--muted);
+    }}
+    .recent-team-name.is-focus {{ color: var(--text); font-weight: 600; }}
+    .recent-score {{
+      font-weight: 700; font-size: 0.88rem; white-space: nowrap;
+      padding: 2px 6px; border-radius: 6px; background: rgba(147, 164, 189, 0.12);
+    }}
+    .recent-date {{ font-size: 0.74rem; white-space: nowrap; }}
+    .recent-empty {{ margin: 8px 0 4px; }}
     .legend {{ display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; margin: 0 0 24px; }}
     .swatch {{
       display: inline-block; width: 12px; height: 12px; border-radius: 3px; margin-right: 4px;
@@ -4570,6 +5046,9 @@ def _page(title: str, body: str, filters: dict[str, str] | None = None, *, extra
       .club {{ gap: 8px; font-size: 1rem; }}
       .club-score {{ font-size: 1.5rem; }}
       .panel {{ margin: 12px 0; padding: 12px; }}
+      .recent-form-grid {{ grid-template-columns: 1fr; gap: 12px; }}
+      .recent-match-row {{ grid-template-columns: 24px minmax(0, 1fr); }}
+      .recent-date {{ grid-column: 2; justify-self: end; }}
       .mls {{ margin: 12px 0; padding: 12px; gap: 12px; }}
       .mls-scoreline {{ gap: 8px; }}
       .mls-goal {{ min-height: 56px; padding: 8px; }}
@@ -4858,6 +5337,20 @@ def _page(title: str, body: str, filters: dict[str, str] | None = None, *, extra
   {body}
   </main>
   <script>
+    document.addEventListener("change", (event) => {{
+      const select = event.target;
+      if (!(select instanceof HTMLSelectElement) || select.name !== "round") return;
+      const form = select.closest("form");
+      if (!form) return;
+      const hasRound = Boolean(select.value);
+      for (const name of ["date_from", "date_to"]) {{
+        const input = form.querySelector(`input[name="${{name}}"]`);
+        if (input instanceof HTMLInputElement) {{
+          input.disabled = hasRound;
+          if (hasRound) input.value = "";
+        }}
+      }}
+    }});
     document.addEventListener("click", async (event) => {{
       const button = event.target.closest("[data-copy], [data-copy-target]");
       if (!(button instanceof HTMLButtonElement)) return;
@@ -6074,6 +6567,7 @@ def _default_filters() -> dict[str, str]:
         "experiment": "BOT-PL-001",
         "league": "",
         "season": "",
+        "round": "",
         "team": "",
         "date_from": "",
         "date_to": "",
@@ -6101,14 +6595,16 @@ def _filters(
         values = source.get(name) or []
         return values[0].strip() if values else default
 
+    round_val = one("round")
     return {
         "engine": "score_model",
         "experiment": "BOT-PL-001",
         "league": one("league").upper(),
         "season": one("season"),
+        "round": round_val,
         "team": one("team"),
-        "date_from": one("date_from"),
-        "date_to": one("date_to"),
+        "date_from": "" if round_val else one("date_from"),
+        "date_to": "" if round_val else one("date_to"),
         "fixture": one("fixture", "all"),
         "status": one("status", "all"),
         "verdict": one("verdict", "all"),
