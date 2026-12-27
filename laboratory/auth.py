@@ -151,13 +151,23 @@ def cookie_value(header: str | None, name: str = COOKIE_NAME) -> str | None:
     jar = SimpleCookie()
     try:
         jar.load(header)
+        morsel = jar.get(name)
+        if morsel is not None:
+            value = morsel.value.strip()
+            if value:
+                return value
     except CookieError:
-        return None
-    morsel = jar.get(name)
-    if morsel is None:
-        return None
-    value = morsel.value.strip()
-    return value or None
+        pass
+    # Fallback: other local-port apps on 127.0.0.1/localhost can set cookies with
+    # brackets or spaces that make SimpleCookie stop parsing before our cookie.
+    for part in header.split(";"):
+        if "=" not in part:
+            continue
+        key, raw_val = part.split("=", 1)
+        if key.strip() == name:
+            value = raw_val.strip().strip('"').strip()
+            return value or None
+    return None
 
 
 def parse_form(body: bytes) -> dict[str, str]:

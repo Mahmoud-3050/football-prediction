@@ -20,6 +20,7 @@ import pytest
 
 from laboratory.auth import (
     DashboardAuth,
+    cookie_value,
     load_dashboard_auth,
     require_auth_for_host,
 )
@@ -45,6 +46,14 @@ def test_session_round_trip() -> None:
     assert auth.verify_session("ops:1:bad", now=1_700_000_000) is False
     assert auth.check_password("ops", "secret") is True
     assert auth.check_password("ops", "wrong") is False
+
+
+def test_cookie_value_ignores_malformed_sibling_cookies() -> None:
+    token = "admin:1798932046:abcdef1234"
+    assert cookie_value(f"bad[cookie]=1; pitch_lab_session={token}") == token
+    assert cookie_value(f"foo=bar baz; pitch_lab_session={token}; other=1") == token
+    assert cookie_value(f'pitch_lab_session="{token}"') == token
+    assert cookie_value("other=1; empty=") is None
 
 
 def test_public_bind_requires_password() -> None:

@@ -210,6 +210,33 @@ def _prospective_scorecard_section(
     return "\n".join(parts)
 
 
+_MARKET_EDGE_CACHE: dict[tuple[str, str | None], tuple[tuple[int, int, int, int, int], dict[str, Any]]] = {}
+
+
+def _db_stamp(connection: sqlite3.Connection) -> tuple[str, tuple[int, int, int, int, int]] | None:
+    """Return (db_path, (total_changes, db_mtime_ns, db_size, wal_mtime_ns, wal_size)) for cache safety."""
+    import os
+
+    try:
+        row = connection.execute("PRAGMA database_list").fetchone()
+    except sqlite3.Error:
+        return None
+    db_path = str(row[2] or "") if row else ""
+    if not db_path:
+        return None
+    try:
+        st = os.stat(db_path)
+        db_mtime, db_size = st.st_mtime_ns, st.st_size
+    except OSError:
+        return None
+    try:
+        wst = os.stat(db_path + "-wal")
+        wal_mtime, wal_size = wst.st_mtime_ns, wst.st_size
+    except OSError:
+        wal_mtime, wal_size = 0, 0
+    return db_path, (connection.total_changes, db_mtime, db_size, wal_mtime, wal_size)
+
+
 def _market_edge_section(
     connection: sqlite3.Connection,
     *,
@@ -218,10 +245,23 @@ def _market_edge_section(
     """Render the Market Benchmark & Closing Line Value (CLV) verdict card."""
     from db.market_odds import evaluate_market_edge
 
-    try:
-        report = evaluate_market_edge(connection, competition=competition)
-    except sqlite3.OperationalError:
-        return ""
+    comp_key = competition.strip().upper() if competition else None
+    stamp_info = _db_stamp(connection)
+    report: dict[str, Any] | None = None
+    if stamp_info is not None:
+        db_path, stamp = stamp_info
+        cached = _MARKET_EDGE_CACHE.get((db_path, comp_key))
+        if cached is not None and cached[0] == stamp:
+            report = cached[1]
+    if report is None:
+        try:
+            report = evaluate_market_edge(connection, competition=competition)
+        except sqlite3.OperationalError:
+            return ""
+        if stamp_info is not None:
+            if len(_MARKET_EDGE_CACHE) > 64:
+                _MARKET_EDGE_CACHE.clear()
+            _MARKET_EDGE_CACHE[(stamp_info[0], comp_key)] = (stamp_info[1], report)
 
     verdict = str(report["verdict"])
     verdict_ar = str(report["verdict_ar"])
@@ -734,13 +774,15 @@ def overview(
     from laboratory.sync import get_latest_sync_job
 
     filters = _filters(query, connection)
-    # SQL-prefilter when possible; still need bodies for calibration charts.
+    # SQL-prefilter when possible; extract only FT 1X2 probabilities for calibration.
     loaded = _load(
         connection,
         filters["engine"],
         filters["experiment"],
         filters=filters,
-        include_body=True,
+        include_body=False,
+        include_ft_1x2=True,
+        include_crests=False,
     )
     rows = _apply(loaded, filters)
     leagues, seasons, teams = _filter_choices(connection, filters.get("league", ""))
@@ -1828,39 +1870,82 @@ def _match_join_sql(
     return sql, [engine, experiment_id, engine, experiment_id]
 
 
+_PAYLOAD_MATCHDAYS_CACHE: dict[tuple[str, str, str], dict[str, str]] = {}
+
+
 def _matchday_map(
     connection: sqlite3.Connection,
     league: str = "",
     season: str = "",
 ) -> dict[str, str]:
     """Extract {match_id: matchday_str} from raw_payloads linked to matches."""
-    sql = """
-        SELECT DISTINCT rp.body_json
-        FROM raw_payloads rp
-        JOIN matches m ON m.raw_payload_id = rp.payload_id
+    inner_sql = """
+        SELECT DISTINCT m.raw_payload_id
+        FROM matches m
         WHERE m.raw_payload_id IS NOT NULL
     """
     params: list[Any] = []
     if league:
-        sql += " AND m.competition = ?"
+        inner_sql += " AND m.competition = ?"
         params.append(league.upper())
     if season:
-        sql += " AND m.season = ?"
+        inner_sql += " AND m.season = ?"
         params.append(str(season))
-    mapping: dict[str, str] = {}
-    for row in connection.execute(sql, params):
-        try:
-            body = json.loads(row["body_json"])
-        except Exception:
-            continue
-        for item in body.get("matches") or []:
-            mid = item.get("id")
-            md = item.get("matchday")
-            if mid is not None and md is not None:
+    meta_rows = connection.execute(
+        f"SELECT rp.payload_id, rp.fetched_at FROM raw_payloads rp WHERE rp.payload_id IN ({inner_sql})",
+        params,
+    ).fetchall()
+    if not meta_rows:
+        return {}
+
+    try:
+        db_row = connection.execute("PRAGMA database_list").fetchone()
+        db_key = str(db_row[2] or "") if db_row else ""
+    except sqlite3.Error:
+        db_key = ""
+    if not db_key:
+        db_key = f"conn:{id(connection)}"
+
+    keys_by_pid: dict[str, tuple[str, str, str]] = {}
+    missing_pids: list[str] = []
+    for row in meta_rows:
+        pid = str(row["payload_id"])
+        cache_key = (db_key, pid, str(row["fetched_at"] or ""))
+        keys_by_pid[pid] = cache_key
+        if cache_key not in _PAYLOAD_MATCHDAYS_CACHE:
+            missing_pids.append(pid)
+
+    if missing_pids:
+        if len(_PAYLOAD_MATCHDAYS_CACHE) > 512:
+            _PAYLOAD_MATCHDAYS_CACHE.clear()
+        for i in range(0, len(missing_pids), 200):
+            chunk = missing_pids[i : i + 200]
+            marks = ",".join("?" for _ in chunk)
+            for p_row in connection.execute(
+                f"SELECT payload_id, body_json FROM raw_payloads WHERE payload_id IN ({marks})",
+                chunk,
+            ).fetchall():
+                pid = str(p_row["payload_id"])
+                raw = p_row["body_json"]
+                parsed_map: dict[str, str] = {}
                 try:
-                    mapping[str(mid)] = str(int(md))
-                except (TypeError, ValueError):
-                    continue
+                    body = json.loads(raw)
+                except Exception:
+                    body = None
+                if isinstance(body, dict):
+                    for item in body.get("matches") or []:
+                        mid = item.get("id")
+                        md = item.get("matchday")
+                        if mid is not None and md is not None:
+                            try:
+                                parsed_map[str(mid)] = str(int(md))
+                            except (TypeError, ValueError):
+                                continue
+                _PAYLOAD_MATCHDAYS_CACHE[keys_by_pid[pid]] = parsed_map
+
+    mapping: dict[str, str] = {}
+    for cache_key in keys_by_pid.values():
+        mapping.update(_PAYLOAD_MATCHDAYS_CACHE.get(cache_key) or {})
     return mapping
 
 
@@ -1977,6 +2062,8 @@ def _enrich_match_rows(
     rows: list[sqlite3.Row] | list[dict[str, Any]],
     *,
     include_body: bool,
+    include_ft_1x2: bool = False,
+    include_crests: bool = True,
 ) -> list[dict[str, Any]]:
     from laboratory.store import (
         competition_emblem_map,
@@ -1988,31 +2075,52 @@ def _enrich_match_rows(
     if not rows:
         return []
     team_ids = {str(row["home_id"]) for row in rows} | {str(row["away_id"]) for row in rows}
-    league_codes = {str(row["competition"] or "PL").upper() for row in rows}
-    crests = team_crest_map(connection, team_ids)
     displays = team_display_map(connection, team_ids)
-    # Never block match lists on crest HTTP downloads (fetch=False).
-    emblems = competition_emblem_map(connection, league_codes, fetch=False)
+    if include_crests:
+        league_codes = {str(row["competition"] or "PL").upper() for row in rows}
+        crests = team_crest_map(connection, team_ids)
+        # Never block match lists on crest HTTP downloads (fetch=False).
+        emblems = competition_emblem_map(connection, league_codes, fetch=False)
+    else:
+        crests = {}
+        emblems = {}
     loaded: list[dict[str, Any]] = []
     for row in rows:
         item = dict(row)
         item["metrics"] = _json(item.get("metrics_json"))
         if include_body:
             item["body"] = _json(item.get("body_json"))
+        elif include_ft_1x2:
+            ft_body: dict[str, Any] = {}
+            eng = item.get("body_engine")
+            if eng:
+                ft_body["engine"] = eng
+            ft_new = _json(item.get("body_ft_1x2"))
+            if ft_new:
+                ft_body["full_time"] = {"result_1x2": ft_new}
+            ft_leg = _json(item.get("body_ft_1x2_legacy"))
+            if ft_leg:
+                ft_body["full_time_1x2"] = ft_leg
+            item["body"] = ft_body
         else:
             item["body"] = item.get("body") or {}
         home_id = str(row["home_id"])
         away_id = str(row["away_id"])
         code = str(row["competition"] or "PL").upper()
-        item["home_crest"] = crests.get(home_id) or crest_url_for_team(
-            home_id, fetch=False
-        )
-        item["away_crest"] = crests.get(away_id) or crest_url_for_team(
-            away_id, fetch=False
-        )
+        if include_crests:
+            item["home_crest"] = crests.get(home_id) or crest_url_for_team(
+                home_id, fetch=False
+            )
+            item["away_crest"] = crests.get(away_id) or crest_url_for_team(
+                away_id, fetch=False
+            )
+            item["league_emblem"] = emblems.get(code)
+        else:
+            item["home_crest"] = None
+            item["away_crest"] = None
+            item["league_emblem"] = None
         item["home_display"] = displays.get(home_id) or str(row["home_name"])
         item["away_display"] = displays.get(away_id) or str(row["away_name"])
-        item["league_emblem"] = emblems.get(code)
         loaded.append(item)
     return loaded
 
@@ -2069,6 +2177,8 @@ def _load(
     *,
     filters: dict[str, str] | None = None,
     include_body: bool = True,
+    include_ft_1x2: bool = False,
+    include_crests: bool = True,
     limit: int | None = None,
     offset: int = 0,
 ) -> list[dict[str, Any]]:
@@ -2081,6 +2191,11 @@ def _load(
     """
     if include_body:
         select += ",\n                   pr.body_json AS body_json"
+    elif include_ft_1x2:
+        select += """,
+                   CASE WHEN ev.metrics_json LIKE '%"scored"%' THEN json_extract(pr.body_json, '$.engine') END AS body_engine,
+                   CASE WHEN ev.metrics_json LIKE '%"scored"%' THEN json_extract(pr.body_json, '$.full_time.result_1x2') END AS body_ft_1x2,
+                   CASE WHEN ev.metrics_json LIKE '%"scored"%' THEN json_extract(pr.body_json, '$.full_time_1x2') END AS body_ft_1x2_legacy"""
     join_sql, join_params = _match_join_sql(
         engine, experiment_id, include_body=include_body
     )
@@ -2092,7 +2207,13 @@ def _load(
         sql += " LIMIT ? OFFSET ?"
         params.extend([int(limit), int(offset)])
     rows = connection.execute(sql, params).fetchall()
-    return _enrich_match_rows(connection, rows, include_body=include_body)
+    return _enrich_match_rows(
+        connection,
+        rows,
+        include_body=include_body,
+        include_ft_1x2=include_ft_1x2,
+        include_crests=include_crests,
+    )
 
 
 def _count_matches(

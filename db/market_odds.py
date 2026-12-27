@@ -326,49 +326,109 @@ def evaluate_market_edge(
             {"model_probs": mp, "close_probs": cp, "close_odds": co, "outcome_idx": y}
         )
 
-    # 2. Backtest predictions (score_model)
+    # 2. Backtest predictions (score_model): narrow to finished matches that have closing odds FIRST,
+    #    then fetch only the newest score_model prediction body per matched match via match_id index.
     backtest_samples: list[dict[str, Any]] = []
     try:
-        b_sql = """
+        m_sql = """
             SELECT m.match_id, UPPER(m.competition) AS competition,
                    m.home_id, m.away_id, m.kickoff,
-                   p.body_json, r.ft_home, r.ft_away
-            FROM predictions p
-            JOIN matches m ON m.match_id = p.match_id
+                   r.ft_home, r.ft_away
+            FROM matches m
             JOIN result_revisions r ON r.match_id = m.match_id
-            WHERE p.engine = 'score_model'
-              AND r.ft_home IS NOT NULL AND r.ft_away IS NOT NULL
+            WHERE r.ft_home IS NOT NULL AND r.ft_away IS NOT NULL
               AND r.revision = (
                   SELECT MAX(r2.revision) FROM result_revisions r2 WHERE r2.match_id = m.match_id
               )
         """
-        b_params: list[Any] = []
+        m_params: list[Any] = []
         if comp_filter:
-            b_sql += " AND UPPER(m.competition) = ?"
-            b_params.append(comp_filter)
-        b_sql += " ORDER BY p.created_at DESC"
-        b_rows = conn.execute(b_sql, b_params).fetchall()
+            m_sql += " AND UPPER(m.competition) = ?"
+            m_params.append(comp_filter)
+        m_rows = conn.execute(m_sql, m_params).fetchall()
     except sqlite3.OperationalError:
-        b_rows = []
+        m_rows = []
 
-    seen_match_ids: set[str] = set()
-    for r in b_rows:
-        mid = str(r["match_id"])
-        if mid in seen_match_ids:
-            continue
+    matched_meta: dict[str, tuple[sqlite3.Row, sqlite3.Row]] = {}
+    for mr in m_rows:
         o_row = _find_odds(
-            str(r["competition"]).upper(),
-            str(r["home_id"]),
-            str(r["away_id"]),
-            str(r["kickoff"]),
+            str(mr["competition"]).upper(),
+            str(mr["home_id"]),
+            str(mr["away_id"]),
+            str(mr["kickoff"]),
         )
-        if o_row is None:
+        if o_row is not None:
+            matched_meta[str(mr["match_id"])] = (mr, o_row)
+
+    preds_by_match: dict[str, list[tuple[str, int, str]]] = {}
+    matched_ids = list(matched_meta)
+    for i in range(0, len(matched_ids), 500):
+        chunk = matched_ids[i : i + 500]
+        marks = ",".join("?" for _ in chunk)
+        try:
+            pred_rows = conn.execute(
+                f"""
+                SELECT prediction_id, match_id, created_at, rowid
+                FROM predictions
+                WHERE match_id IN ({marks}) AND engine = 'score_model'
+                """,
+                chunk,
+            ).fetchall()
+        except sqlite3.OperationalError:
+            pred_rows = []
+        for pr in pred_rows:
+            preds_by_match.setdefault(str(pr["match_id"]), []).append(
+                (str(pr["created_at"] or ""), int(pr["rowid"]), str(pr["prediction_id"]))
+            )
+    sorted_preds_by_match: dict[str, list[str]] = {
+        mid: [pid for _, _, pid in sorted(entries, reverse=True)]
+        for mid, entries in preds_by_match.items()
+    }
+
+    def _fetch_r1x2(pid_list: list[str]) -> dict[str, dict[str, Any]]:
+        out: dict[str, dict[str, Any]] = {}
+        for i in range(0, len(pid_list), 500):
+            chunk = pid_list[i : i + 500]
+            marks = ",".join("?" for _ in chunk)
+            for row in conn.execute(
+                f"""
+                SELECT prediction_id,
+                       json_extract(body_json, '$.full_time.result_1x2') AS r1x2_json
+                FROM predictions
+                WHERE prediction_id IN ({marks})
+                """,
+                chunk,
+            ).fetchall():
+                raw = row["r1x2_json"]
+                if not raw:
+                    continue
+                try:
+                    parsed = json.loads(raw)
+                except (TypeError, ValueError):
+                    continue
+                if isinstance(parsed, dict) and all(k in parsed for k in ("home", "draw", "away")):
+                    out[str(row["prediction_id"])] = parsed
+        return out
+
+    primary_pids = [pids[0] for pids in sorted_preds_by_match.values() if pids]
+    r1x2_by_pid = _fetch_r1x2(primary_pids)
+    fallback_pids = [
+        pid
+        for mid, pids in sorted_preds_by_match.items()
+        if pids and pids[0] not in r1x2_by_pid
+        for pid in pids[1:]
+    ]
+    if fallback_pids:
+        r1x2_by_pid.update(_fetch_r1x2(fallback_pids))
+
+    for mid, (mr, o_row) in matched_meta.items():
+        r1x2 = None
+        for pid in sorted_preds_by_match.get(mid, ()):
+            r1x2 = r1x2_by_pid.get(pid)
+            if r1x2 is not None:
+                break
+        if r1x2 is None:
             continue
-        body = json.loads(r["body_json"])
-        r1x2 = ((body.get("full_time") or {}).get("result_1x2") or {})
-        if not all(k in r1x2 for k in ("home", "draw", "away")):
-            continue
-        seen_match_ids.add(mid)
         co = (
             float(o_row["close_home_odds"]),
             float(o_row["close_draw_odds"]),
@@ -376,7 +436,7 @@ def evaluate_market_edge(
         )
         cp = remove_vig_1x2(*co)
         mp = (float(r1x2["home"]), float(r1x2["draw"]), float(r1x2["away"]))
-        hg, ag = int(r["ft_home"]), int(r["ft_away"])
+        hg, ag = int(mr["ft_home"]), int(mr["ft_away"])
         y = 0 if hg > ag else (1 if hg == ag else 2)
         backtest_samples.append(
             {"model_probs": mp, "close_probs": cp, "close_odds": co, "outcome_idx": y}
